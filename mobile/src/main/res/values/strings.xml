@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">糯米播放器</string>
+    <string name="playing_queue_label">Playing queue</string>
+    <string name="action_show_lyrics">Show lyrics</string>
+    <string name="menu_view_guide">查看教程</string>
+    <string name="menu_content_description">菜单</string>
+</resources>
