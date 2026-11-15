@@ -14,19 +14,20 @@ import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 public final class LyricFetcher {
-    private static final String API_URL = "https://music.163.com/api/song/lyric?id=%s&lv=1";
+    private static final String API_URL = "https://music.163.com/api/song/lyric?id=%s&lv=-1&tv=-1";
     private static final String TAG = "LyricFetcher";
     private static final ExecutorService executor = Executors.newSingleThreadExecutor();
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private static final Map<String, String> lyricCache = new LinkedHashMap<String, String>(50, 0.75f, true) {
+    private static final Map<String, String[]> lyricCache = new LinkedHashMap<String, String[]>(50, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<String, String[]> eldest) {
             return size() > 50;
         }
     };
 
     public interface Callback {
-        void onLyricResult(String mediaId, String lyrics);
+        /** translation 是网易云的翻译歌词（tlyric），没有就是 null。 */
+        void onLyricResult(String mediaId, String lyrics, String translation);
     }
 
     private LyricFetcher() {
@@ -38,18 +39,18 @@ public final class LyricFetcher {
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    callback.onLyricResult(mediaId, null);
+                    callback.onLyricResult(mediaId, null, null);
                 }
             });
         } else {
             executor.execute(new Runnable() {
                 @Override
                 public void run() {
-                    final String lyrics = fetchSync(mediaId);
+                    final String[] result = fetchSync(mediaId);
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            callback.onLyricResult(mediaId, lyrics);
+                            callback.onLyricResult(mediaId, result[0], result[1]);
                         }
                     });
                 }
@@ -57,7 +58,7 @@ public final class LyricFetcher {
         }
     }
 
-    private static String fetchSync(String mediaId) {
+    private static String[] fetchSync(String mediaId) {
         synchronized (lyricCache) {
             if (lyricCache.containsKey(mediaId)) {
                 Log.i(TAG, "⚡ 从内存缓存中获取歌词 mediaId=" + mediaId);
@@ -77,7 +78,7 @@ public final class LyricFetcher {
             int responseCode = connection.getResponseCode();
             if (responseCode != 200) {
                 Log.w(TAG, "HTTP " + responseCode + " for mediaId=" + mediaId);
-                return null;
+                return new String[2];
             }
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), "UTF-8"));
@@ -91,25 +92,36 @@ public final class LyricFetcher {
             JSONObject jsonObject = new JSONObject(sb.toString());
             if (!jsonObject.has("lrc")) {
                 Log.i(TAG, "API 返回无歌词 mediaId=" + mediaId);
-                return null;
+                return new String[2];
             }
 
             JSONObject lrcObj = jsonObject.getJSONObject("lrc");
             String optString = lrcObj.optString("lyric", null);
             if (optString == null || optString.isEmpty()) {
                 Log.i(TAG, "API 返回无歌词 mediaId=" + mediaId);
-                return null;
+                return new String[2];
             }
+
+            String translation = null;
+            JSONObject tlyricObj = jsonObject.optJSONObject("tlyric");
+            if (tlyricObj != null) {
+                translation = tlyricObj.optString("lyric", null);
+                if (translation != null && translation.trim().isEmpty()) {
+                    translation = null;
+                }
+            }
+            String[] result = new String[] {optString, translation};
 
             synchronized (lyricCache) {
-                lyricCache.put(mediaId, optString);
+                lyricCache.put(mediaId, result);
             }
 
-            Log.i(TAG, "获取歌词成功 mediaId=" + mediaId + " len=" + optString.length());
-            return optString;
+            Log.i(TAG, "获取歌词成功 mediaId=" + mediaId + " len=" + optString.length()
+                    + " 翻译=" + (translation != null ? "len=" + translation.length() : "无"));
+            return result;
         } catch (Exception e) {
             Log.e(TAG, "获取歌词失败 mediaId=" + mediaId, e);
-            return null;
+            return new String[2];
         } finally {
             if (connection != null) {
                 connection.disconnect();

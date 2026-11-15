@@ -52,6 +52,27 @@ public class MyMusicService extends MediaBrowserServiceCompat {
     private static final String TAG = "Mirror";
     private MediaSessionCompat mSession;
     private MediaControllerCompat remoteCtrl;
+    private final AutoBinder autoBinder = new AutoBinder(this, new AutoBinder.Sink() {
+        @Override
+        public void onSession(String pkg, MediaSessionCompat.Token token, String how) {
+            if (MyMusicService.this.remoteCtrl != null && token.equals(MyMusicService.this.remoteCtrl.getSessionToken())) {
+                return;
+            }
+            Log.i(MyMusicService.TAG, "自动连接 " + pkg + "（" + how + "）");
+            // 走和通知嗅探一样的入口，歌词模式等状态会一起设置好
+            Intent intent = new Intent(MyMusicService.ACTION_CONTROLLER);
+            intent.putExtra("pkg", pkg);
+            intent.putExtra("binder", token);
+            MyMusicService.this.tokenRx.onReceive(MyMusicService.this, intent);
+        }
+
+        @Override
+        public void onGiveUp(String pkg) {
+            if (MyMusicService.this.remoteCtrl == null) {
+                MyMusicService.this.launchOrNotify(pkg, MyMusicService.this.getSharedPreferences("session_pref", 0).getString("last_label", pkg));
+            }
+        }
+    });
     private final MediaControllerCompat.Callback remoteCb = new RemoteCallback();
     private List<Pair<Long, String>> parsedLyrics = new ArrayList();
     private boolean isLyricsMode = false;
@@ -76,6 +97,10 @@ public class MyMusicService extends MediaBrowserServiceCompat {
     private boolean isNcmSource = false;
     private String lastNcmMediaId = null;
     private String ncmFetchedLyrics = null;
+    // 网易云翻译歌词（移植自 charlottejas/NuomiPlayer#13）：日语等非中英文歌词时上面显示翻译、下面显示原文
+    private String ncmFetchedTranslation = null;
+    private String lastTranslationRaw = null;
+    private List<Pair<Long, String>> parsedTranslation = new ArrayList();
     private final Runnable lyricsUpdater = new Runnable() { // from class: com.nuomi.shared.MyMusicService.1
         @Override // java.lang.Runnable
         public void run() {
@@ -141,6 +166,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                     MyMusicService.this.ncmFetchedLyrics = null;
                     MyMusicService.this.lastNcmMediaId = null;
                     MyMusicService.this.lastLyricsRaw = null;
+                    MyMusicService.this.clearTranslation();
                     MyMusicService.this.parsedLyrics.clear();
                     if (MyMusicService.this.isNcmMode && !MyMusicService.this.isNcmSource) {
                         Log.i(MyMusicService.TAG, "switched to unsupported source=" + stringExtra + ", disabling lyrics");
@@ -231,11 +257,12 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 MyMusicService.this.ncmFetchedLyrics = null;
                 MyMusicService.this.lastLyricsRaw = null;
                 MyMusicService.this.parsedLyrics.clear();
+                MyMusicService.this.clearTranslation();
                 Log.i(MyMusicService.TAG, "NCM song changed, fetching lyrics for mediaId=" + string);
                 LyricFetcher.fetch(string, new LyricFetcher.Callback() { // from class: com.nuomi.shared.MyMusicService$RemoteCallback$$ExternalSyntheticLambda0
                     @Override // com.nuomi.shared.LyricFetcher.Callback
-                    public final void onLyricResult(String str, String str2) {
-                        MyMusicService.RemoteCallback.this.lambda$onMetadataChanged$0(str, str2);
+                    public final void onLyricResult(String str, String str2, String translation) {
+                        MyMusicService.RemoteCallback.this.lambda$onMetadataChanged$0(str, str2, translation);
                     }
                 });
             }
@@ -243,11 +270,12 @@ public class MyMusicService extends MediaBrowserServiceCompat {
         }
 
         /* JADX INFO: Access modifiers changed from: private */
-        public /* synthetic */ void lambda$onMetadataChanged$0(String str, String str2) {
+        public /* synthetic */ void lambda$onMetadataChanged$0(String str, String str2, String translation) {
             if (str == null || !str.equals(MyMusicService.this.lastNcmMediaId)) {
                 return;
             }
             MyMusicService.this.ncmFetchedLyrics = str2;
+            MyMusicService.this.ncmFetchedTranslation = translation;
             Log.i(MyMusicService.TAG, "NCM lyrics fetched: " + (str2 != null ? "len=" + str2.length() : "null"));
             if (!MyMusicService.this.isLyricsMode || str2 == null) {
                 return;
@@ -384,6 +412,12 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 this.lastLyricsRaw = str;
                 parseLyrics(str);
             }
+            String translationRaw = this.isNcmSource ? this.ncmFetchedTranslation : null;
+            if (translationRaw != null && !translationRaw.equals(this.lastTranslationRaw)) {
+                this.lastTranslationRaw = translationRaw;
+                this.parsedTranslation = parseLrc(translationRaw);
+                Log.i(TAG, "parsed " + this.parsedTranslation.size() + " translation lines");
+            }
             long clockPosition = clockPosition();
             str2 = "";
             if (this.parsedLyrics.isEmpty()) {
@@ -405,10 +439,22 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 int i4 = i2 + 1;
                 str2 = str4;
                 str3 = i4 < this.parsedLyrics.size() ? (String) this.parsedLyrics.get(i4).second : "";
+                String translatedLine = i2 >= 0 && !isChineseOrEnglish(str4) ? lineAt(this.parsedTranslation, clockPosition) : null;
+                if (translatedLine != null) {
+                    str2 = translatedLine;
+                    str3 = str4;
+                }
             }
             MediaMetadataCompat.Builder builder = new MediaMetadataCompat.Builder();
             builder.putString("android.media.metadata.TITLE", str2);
             builder.putString("android.media.metadata.ARTIST", str3);
+            String songTitle = mediaMetadataCompat.getString("android.media.metadata.TITLE");
+            String songArtist = mediaMetadataCompat.getString("android.media.metadata.ARTIST");
+            if (songTitle != null && songArtist != null) {
+                builder.putString("android.media.metadata.ALBUM", songTitle + " - " + songArtist);
+            } else if (songTitle != null) {
+                builder.putString("android.media.metadata.ALBUM", songTitle);
+            }
             Bitmap bitmap = mediaMetadataCompat.getBitmap("android.media.metadata.ALBUM_ART");
             if (bitmap == null && this.isNcmSource && (bitmap = mediaMetadataCompat.getBitmap("android.media.metadata.DISPLAY_ICON")) == null) {
                 bitmap = mediaMetadataCompat.getBitmap("android.media.metadata.ART");
@@ -436,6 +482,70 @@ public class MyMusicService extends MediaBrowserServiceCompat {
             addRepeatButton(actions, this.lastRemoteMeta);
             this.mSession.setPlaybackState(actions.build());
         }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    public void clearTranslation() {
+        this.ncmFetchedTranslation = null;
+        this.lastTranslationRaw = null;
+        this.parsedTranslation = new ArrayList();
+    }
+
+    private static List<Pair<Long, String>> parseLrc(String raw) {
+        List<Pair<Long, String>> out = new ArrayList();
+        Pattern compile = Pattern.compile("\\[(\\d{1,2}):(\\d{2}(?:\\.\\d{1,3})?)\\](.*)");
+        for (String line : raw.split("\n")) {
+            Matcher matcher = compile.matcher(line);
+            if (matcher.find()) {
+                long t = (long) (((Integer.parseInt(matcher.group(1)) * 60) + Float.parseFloat(matcher.group(2))) * 1000.0f);
+                String text = matcher.group(3).trim();
+                if (!text.isEmpty()) {
+                    out.add(new Pair<>(Long.valueOf(t), text));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 取 timeMs 时刻正在唱的那一行；没有就返回 null。 */
+    private static String lineAt(List<Pair<Long, String>> lines, long timeMs) {
+        int lo = 0;
+        int hi = lines.size() - 1;
+        int ans = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (((Long) lines.get(mid).first).longValue() <= timeMs) {
+                ans = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return ans >= 0 ? (String) lines.get(ans).second : null;
+    }
+
+    /** 含日文假名就不是中英文；有汉字算中文；80% 以上是 ASCII 算英文。 */
+    private static boolean isChineseOrEnglish(String text) {
+        if (text == null || text.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            Character.UnicodeBlock block = Character.UnicodeBlock.of(text.charAt(i));
+            if (block == Character.UnicodeBlock.HIRAGANA || block == Character.UnicodeBlock.KATAKANA) {
+                return false;
+            }
+        }
+        int ascii = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.UnicodeBlock.of(c) == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS) {
+                return true;
+            }
+            if (c >= ' ' && c <= '~') {
+                ascii++;
+            }
+        }
+        return ascii > text.length() * 0.8;
     }
 
     private void parseLyrics(String str) {
@@ -492,35 +602,10 @@ public class MyMusicService extends MediaBrowserServiceCompat {
         localBroadcastManager.registerReceiver(this.tokenRx, new IntentFilter(ACTION_CONTROLLER));
         localBroadcastManager.registerReceiver(this.autoLyricsReceiver, new IntentFilter(ACTION_TOGGLE_LYRICS_MODE));
         localBroadcastManager.sendBroadcast(new Intent("com.nuomi.REQUEST_TOKEN"));
+        // 自动连上上次选的播放器：已有会话就直接连，没在运行就在后台叫醒它
         String lastPkg = getSharedPreferences("session_pref", 0).getString("last_pkg", null);
         if (this.remoteCtrl == null && lastPkg != null) {
-            try {
-                MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
-                if (msm != null) {
-                    List<MediaController> controllers = null;
-                    try {
-                        controllers = msm.getActiveSessions(new ComponentName(this, getPackageName() + ".MusicSessionSniffer"));
-                    } catch (SecurityException unused) {
-                    }
-                    if (controllers == null || controllers.isEmpty()) {
-                        try { controllers = msm.getActiveSessions(null); } catch (Throwable unused) {}
-                    }
-                    if (controllers != null) {
-                        for (MediaController mc : controllers) {
-                            if (lastPkg.equals(mc.getPackageName())) {
-                                MediaSessionCompat.Token token = MediaSessionCompat.Token.fromToken(mc.getSessionToken());
-                                this.remoteCtrl = new MediaControllerCompat(this, token);
-                                this.remoteCtrl.registerCallback(this.remoteCb);
-                                mirror(this.remoteCtrl.getMetadata(), this.remoteCtrl.getPlaybackState());
-                                Log.i(TAG, "MyMusicService onCreate: fallback bound to active session=" + lastPkg);
-                                break;
-                            }
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Fallback session bind failed in onCreate", e);
-            }
+            this.autoBinder.start(lastPkg);
         }
         boolean z = getSharedPreferences("settings", 0).getBoolean("autoLyrics", false);
         Log.i(TAG, "autoLyrics=" + z);
@@ -601,11 +686,12 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 }
             } catch (Exception unused2) {
             }
-            MyMusicService.this.launchOrNotify(str, str2);
             MyMusicService.this.mSession.setMetadata(new MediaMetadataCompat.Builder().putString("android.media.metadata.TITLE", "已选择: " + str2).putString("android.media.metadata.ARTIST", "请在手机上播放音乐").putLong("android.media.metadata.DURATION", 0L).build());
             MyMusicService.this.mSession.setPlaybackState(MyMusicService.this.buildMinimalState(2, 0L, 0.0f));
             MyMusicService.this.updateSessionActive("playFromMediaId");
             MyMusicService.this.notifyChildrenChanged("root");
+            // 先试着在后台叫醒并连上（连上后会覆盖上面的占位信息）；不行再打开 App 或发通知
+            MyMusicService.this.autoBinder.start(str);
         }
 
         @Override // android.support.v4.media.session.MediaSessionCompat.Callback
@@ -697,6 +783,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
     @Override // androidx.media.MediaBrowserServiceCompat, android.app.Service
     public void onDestroy() {
         this.handler.removeCallbacks(this.lyricsUpdater);
+        this.autoBinder.stop();
         MediaControllerCompat mediaControllerCompat = this.remoteCtrl;
         if (mediaControllerCompat != null) {
             mediaControllerCompat.unregisterCallback(this.remoteCb);
@@ -712,6 +799,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
     public MediaBrowserServiceCompat.BrowserRoot onGetRoot(String str, int i, Bundle bundle) {
         return new MediaBrowserServiceCompat.BrowserRoot("root", null);
     }
+
 
     private Bitmap drawableToBitmap(Drawable drawable) {
         if (drawable instanceof BitmapDrawable) {
