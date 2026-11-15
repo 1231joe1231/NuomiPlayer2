@@ -49,7 +49,14 @@ public class MyMusicService extends MediaBrowserServiceCompat {
     private static final String CUSTOM_ACTION_SHOW_LYRICS = "com.nuomi.SHOW_LYRICS";
     private static final String PKG_NCM = "com.netease.cloudmusic";
     private static final String PKG_QQ = "com.tencent.qqmusic";
+    private static final String PKG_ANDROID_AUTO = "com.google.android.projection.gearhead";
     private static final String TAG = "Mirror";
+    // 连着 Android Auto 时撑住 48 kHz 立体声媒体通道，并在 B站开始放时暂停音乐
+    private final StereoKeeper stereoKeeper = new StereoKeeper(this);
+    private final VideoPauser videoPauser = new VideoPauser(this, this.stereoKeeper::reacquire);
+    // 连上 Android Auto 后自动续播选中的播放器，每次连接只播一次（服务随 Android Auto 断开而销毁）
+    private boolean autoPlayWanted = false;
+    private boolean autoPlayDone = false;
     private MediaSessionCompat mSession;
     private MediaControllerCompat remoteCtrl;
     private final AutoBinder autoBinder = new AutoBinder(this, new AutoBinder.Sink() {
@@ -199,6 +206,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                     MyMusicService.this.updateSessionActive("autoLyricsOnStartup");
                     MyMusicService.this.notifyChildrenChanged("__default__");
                     MyMusicService.this.notifyChildrenChanged("__active__");
+                    MyMusicService.this.maybeAutoPlay();
                 } catch (Exception e) {
                     Log.e(MyMusicService.TAG, "failed to bind controller", e);
                 }
@@ -782,6 +790,10 @@ public class MyMusicService extends MediaBrowserServiceCompat {
 
     @Override // androidx.media.MediaBrowserServiceCompat, android.app.Service
     public void onDestroy() {
+        // 只有 Android Auto 会连这个服务，走到这里就是 Android Auto 断开了
+        this.videoPauser.pauseAll();
+        this.stereoKeeper.stop();
+        this.videoPauser.stop();
         this.handler.removeCallbacks(this.lyricsUpdater);
         this.autoBinder.stop();
         MediaControllerCompat mediaControllerCompat = this.remoteCtrl;
@@ -797,9 +809,39 @@ public class MyMusicService extends MediaBrowserServiceCompat {
 
     @Override // androidx.media.MediaBrowserServiceCompat
     public MediaBrowserServiceCompat.BrowserRoot onGetRoot(String str, int i, Bundle bundle) {
+        // 只有 Android Auto 会连这个服务；它一断开，服务就销毁，onDestroy 里会停掉
+        if (PKG_ANDROID_AUTO.equals(str)) {
+            this.stereoKeeper.start();
+            this.videoPauser.start();
+            if (!this.autoPlayDone) {
+                this.autoPlayWanted = true;
+                maybeAutoPlay();
+            }
+        }
         return new MediaBrowserServiceCompat.BrowserRoot("root", null);
     }
 
+    /**
+     * 连上 Android Auto 后让选中的播放器（网易云）接着放，不用再在车机上点一下。
+     * 播放器的会话可能要等 AutoBinder 叫醒后才拿到，所以连上会话时也会再调一次。
+     * 已经在放、或者 B站正在放视频时不动。
+     */
+    private void maybeAutoPlay() {
+        if (!this.autoPlayWanted || this.remoteCtrl == null) return;
+        this.autoPlayWanted = false;
+        this.autoPlayDone = true;
+        PlaybackStateCompat state = this.remoteCtrl.getPlaybackState();
+        if (state != null && state.getState() == PlaybackStateCompat.STATE_PLAYING) {
+            Log.i(TAG, "连上 Android Auto：播放器已经在放");
+            return;
+        }
+        if (this.videoPauser.videoPlaying()) {
+            Log.i(TAG, "连上 Android Auto：B站正在放，不自动续播");
+            return;
+        }
+        Log.i(TAG, "连上 Android Auto：自动续播");
+        this.remoteCtrl.getTransportControls().play();
+    }
 
     private Bitmap drawableToBitmap(Drawable drawable) {
         if (drawable instanceof BitmapDrawable) {
