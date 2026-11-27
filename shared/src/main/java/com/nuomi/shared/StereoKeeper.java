@@ -101,6 +101,24 @@ final class StereoKeeper {
         }
     }
 
+    /**
+     * 让糯米重新成为"最近开始出声的 App"。
+     *
+     * 系统选媒体按键会话（蓝牙 AVRCP 的歌名、歌词就跟着它走）时，按各 App 最近一次开始出声的先后排。
+     * 底噪从连上 Android Auto 起一直在放，网易云每次开始播放或切歌都会排到它前面，
+     * 车上就变回网易云自己的蓝牙信息。暂停再马上继续播放底噪，就能把糯米重新排到最前。
+     */
+    void bump() {
+        if (track == null) return;
+        try {
+            track.pause();
+            track.play();
+            Log.i(TAG, "底噪重新开始，抢回媒体按键会话");
+        } catch (Exception e) {
+            Log.w(TAG, "底噪重新开始失败", e);
+        }
+    }
+
     void stop() {
         if (focusRequest != null && audioManager != null) {
             audioManager.abandonAudioFocusRequest(focusRequest);

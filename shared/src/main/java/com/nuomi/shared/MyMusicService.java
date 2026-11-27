@@ -116,10 +116,23 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                     MyMusicService myMusicService = MyMusicService.this;
                     myMusicService.applyLyricsOverlay(myMusicService.lastRemoteMeta);
                 }
-                MyMusicService.this.handler.postDelayed(this, 1000L);
+                MyMusicService.this.handler.postDelayed(this, MyMusicService.this.delayToNextLine());
             }
         }
     };
+
+    /** 到下一句歌词开始还有多久：准点换句，而不是每秒查一次（那样平均晚半秒）。 */
+    long delayToNextLine() {
+        if (this.baseState != 3 || this.parsedLyrics.isEmpty()) return 1000L;
+        long now = clockPosition();
+        long next = -1;
+        for (Pair<Long, String> line : this.parsedLyrics) {
+            if (line.first > now) { next = line.first; break; }
+        }
+        if (next < 0) return 1000L;
+        // 多等 20 ms，确保到点时已经跨进下一句
+        return Math.max(30L, Math.min(1000L, next - now + 20L));
+    }
     private final BroadcastReceiver autoLyricsReceiver = new BroadcastReceiver() { // from class: com.nuomi.shared.MyMusicService.2
         @Override // android.content.BroadcastReceiver
         public void onReceive(Context context, Intent intent) {
@@ -267,6 +280,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 MyMusicService.this.parsedLyrics.clear();
                 MyMusicService.this.clearTranslation();
                 Log.i(MyMusicService.TAG, "NCM song changed, fetching lyrics for mediaId=" + string);
+                MyMusicService.this.scheduleBump("切歌");
                 LyricFetcher.fetch(string, new LyricFetcher.Callback() { // from class: com.nuomi.shared.MyMusicService$RemoteCallback$$ExternalSyntheticLambda0
                     @Override // com.nuomi.shared.LyricFetcher.Callback
                     public final void onLyricResult(String str, String str2, String translation) {
@@ -294,6 +308,10 @@ public class MyMusicService extends MediaBrowserServiceCompat {
 
         @Override // android.support.v4.media.session.MediaControllerCompat.Callback
         public void onPlaybackStateChanged(PlaybackStateCompat playbackStateCompat) {
+            PlaybackStateCompat previous = MyMusicService.this.lastRemoteState;
+            boolean wasPlaying = previous != null && previous.getState() == PlaybackStateCompat.STATE_PLAYING;
+            boolean nowPlaying = playbackStateCompat != null && playbackStateCompat.getState() == PlaybackStateCompat.STATE_PLAYING;
+            if (nowPlaying && !wasPlaying) MyMusicService.this.scheduleBump("开始播放");
             MyMusicService.this.lastRemoteState = playbackStateCompat;
             MyMusicService.this.mirror(null, playbackStateCompat);
         }
@@ -428,6 +446,8 @@ public class MyMusicService extends MediaBrowserServiceCompat {
             }
             long clockPosition = clockPosition();
             str2 = "";
+            String prevLine = null;
+            String afterNextLine = null;
             if (this.parsedLyrics.isEmpty()) {
                 str3 = "";
             } else {
@@ -447,6 +467,8 @@ public class MyMusicService extends MediaBrowserServiceCompat {
                 int i4 = i2 + 1;
                 str2 = str4;
                 str3 = i4 < this.parsedLyrics.size() ? (String) this.parsedLyrics.get(i4).second : "";
+                prevLine = i2 >= 1 ? (String) this.parsedLyrics.get(i2 - 1).second : "";
+                afterNextLine = i2 + 2 < this.parsedLyrics.size() ? (String) this.parsedLyrics.get(i2 + 2).second : "";
                 String translatedLine = i2 >= 0 && !isChineseOrEnglish(str4) ? lineAt(this.parsedTranslation, clockPosition) : null;
                 if (translatedLine != null) {
                     str2 = translatedLine;
@@ -458,10 +480,17 @@ public class MyMusicService extends MediaBrowserServiceCompat {
             builder.putString("android.media.metadata.ARTIST", str3);
             String songTitle = mediaMetadataCompat.getString("android.media.metadata.TITLE");
             String songArtist = mediaMetadataCompat.getString("android.media.metadata.ARTIST");
-            if (songTitle != null && songArtist != null) {
-                builder.putString("android.media.metadata.ALBUM", songTitle + " - " + songArtist);
-            } else if (songTitle != null) {
-                builder.putString("android.media.metadata.ALBUM", songTitle);
+            String songAlbum = mediaMetadataCompat.getString("android.media.metadata.ALBUM");
+            String songLine = songTitle != null && songArtist != null ? songTitle + " - " + songArtist : songTitle;
+            // 车上的 a4lyr 在全角竖线（U+FF5C）处拆专辑字段：歌名 - 歌手｜专辑｜上一句｜下下句。
+            // 有歌词时发四段，仪表用歌词列布局；没歌词时只发两段，仪表用居中卡片。
+            if (songLine != null && prevLine != null) {
+                builder.putString("android.media.metadata.ALBUM", songLine + "｜" + (songAlbum != null ? songAlbum : "")
+                        + "｜" + prevLine.replace('｜', '|') + "｜" + afterNextLine.replace('｜', '|'));
+            } else if (songLine != null && songAlbum != null && !songAlbum.isEmpty()) {
+                builder.putString("android.media.metadata.ALBUM", songLine + "｜" + songAlbum);
+            } else if (songLine != null) {
+                builder.putString("android.media.metadata.ALBUM", songLine);
             }
             Bitmap bitmap = mediaMetadataCompat.getBitmap("android.media.metadata.ALBUM_ART");
             if (bitmap == null && this.isNcmSource && (bitmap = mediaMetadataCompat.getBitmap("android.media.metadata.DISPLAY_ICON")) == null) {
@@ -795,6 +824,8 @@ public class MyMusicService extends MediaBrowserServiceCompat {
         this.stereoKeeper.stop();
         this.videoPauser.stop();
         this.handler.removeCallbacks(this.lyricsUpdater);
+        this.handler.removeCallbacks(this.bumpRunnable);
+        unwatchMediaKeySession();
         this.autoBinder.stop();
         MediaControllerCompat mediaControllerCompat = this.remoteCtrl;
         if (mediaControllerCompat != null) {
@@ -812,6 +843,7 @@ public class MyMusicService extends MediaBrowserServiceCompat {
         // 只有 Android Auto 会连这个服务；它一断开，服务就销毁，onDestroy 里会停掉
         if (PKG_ANDROID_AUTO.equals(str)) {
             this.stereoKeeper.start();
+            if (this.keySessionListener == null && this.playbackWatcher == null) watchMediaKeySession();
             this.videoPauser.start();
             if (!this.autoPlayDone) {
                 this.autoPlayWanted = true;
@@ -826,6 +858,82 @@ public class MyMusicService extends MediaBrowserServiceCompat {
      * 播放器的会话可能要等 AutoBinder 叫醒后才拿到，所以连上会话时也会再调一次。
      * 已经在放、或者 B站正在放视频时不动。
      */
+    // 播放器开始出声后等一会儿再抢回媒体按键会话，让它的播放先登记上
+    private final Runnable bumpRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (MyMusicService.this.lyricsSupported() && MyMusicService.this.isLyricsMode) {
+                MyMusicService.this.lastBumpAt = android.os.SystemClock.elapsedRealtime();
+                MyMusicService.this.stereoKeeper.bump();
+            }
+        }
+    };
+
+    void scheduleBump(String why) {
+        scheduleBump(why, 1000);
+    }
+
+    void scheduleBump(String why, long delayMs) {
+        Log.i(TAG, "稍后抢回媒体按键会话: " + why);
+        this.handler.removeCallbacks(this.bumpRunnable);
+        this.handler.postDelayed(this.bumpRunnable, delayMs);
+    }
+
+    /*
+     * 蓝牙（AVRCP）的歌名、歌词跟着系统的媒体按键会话走。网易云放歌途中也会新开播放通道
+     * （预加载下一首等），每次都会把会话抢走，只在开始播放、切歌时抢回来不够。
+     * 首选：系统通知媒体按键会话换人（Android 13+，需要通知使用权）就马上抢回。
+     * 兜底：拿不到这个通知时，任何 App 的播放状态一变就抢；自己抢完 2 秒内的变化不理，免得自己触发自己。
+     */
+    private android.media.session.MediaSessionManager.OnMediaKeyEventSessionChangedListener keySessionListener;
+    private android.media.AudioManager.AudioPlaybackCallback playbackWatcher;
+    private long lastBumpAt;
+
+    private void watchMediaKeySession() {
+        android.media.session.MediaSessionManager msm =
+                (android.media.session.MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+        if (android.os.Build.VERSION.SDK_INT >= 33 && msm != null) {
+            try {
+                this.keySessionListener = (pkg, token) -> {
+                    if (pkg != null && !getPackageName().equals(pkg)) {
+                        scheduleBump("媒体按键会话被 " + pkg + " 拿走", 300);
+                    }
+                };
+                msm.addOnMediaKeyEventSessionChangedListener(getMainExecutor(), this.keySessionListener);
+                Log.i(TAG, "监听媒体按键会话变化");
+                return;
+            } catch (Exception e) {
+                this.keySessionListener = null;
+                Log.w(TAG, "不能监听媒体按键会话，改为监听播放变化", e);
+            }
+        }
+        android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (am == null) return;
+        this.playbackWatcher = new android.media.AudioManager.AudioPlaybackCallback() {
+            @Override
+            public void onPlaybackConfigChanged(java.util.List<android.media.AudioPlaybackConfiguration> configs) {
+                if (android.os.SystemClock.elapsedRealtime() - MyMusicService.this.lastBumpAt < 2000) return;
+                scheduleBump("播放状态变化", 500);
+            }
+        };
+        am.registerAudioPlaybackCallback(this.playbackWatcher, this.handler);
+    }
+
+    private void unwatchMediaKeySession() {
+        try {
+            if (this.keySessionListener != null && android.os.Build.VERSION.SDK_INT >= 33) {
+                ((android.media.session.MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE))
+                        .removeOnMediaKeyEventSessionChangedListener(this.keySessionListener);
+            }
+            if (this.playbackWatcher != null) {
+                ((android.media.AudioManager) getSystemService(AUDIO_SERVICE)).unregisterAudioPlaybackCallback(this.playbackWatcher);
+            }
+        } catch (Exception ignored) {
+        }
+        this.keySessionListener = null;
+        this.playbackWatcher = null;
+    }
+
     private void maybeAutoPlay() {
         if (!this.autoPlayWanted || this.remoteCtrl == null) return;
         this.autoPlayWanted = false;
